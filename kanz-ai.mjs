@@ -145,6 +145,12 @@ const T = {
         kanz_app: app && { ...app, download: SITE + app.file }, sources_unavailable_now: loadErrors, loaded_at: new Date(S.at).toISOString(),
         rule: 'Open-source / free apps only. Every version has a SHA-256.' };
     } },
+  overview: {
+    d: 'One-call summary for tools that can only open a URL: store facts, top categories, newest apps and how to call the other tools.',
+    p: {}, f: async (S) => {
+      const info = await T.store_info.f(S, {}); const cats = await T.list_categories.f(S, {}); const nw = await T.browse.f(S, { limit: 10 });
+      return { ...info, top_categories: cats.slice(0, 12), newest_updated: nw.results, next: 'Use /api/search_apps?q=<text>, /api/get_app?id=<id>, /api/get_download?id=<id>' };
+    } },
   search_apps: {
     d: 'Search every app in the store (Kanz catalog + F-Droid + IzzyOnDroid + other repos). Ranked by name/id/summary match.',
     p: { query: ['string', 'search text', 1], source: ['string', 'optional: kanz, fdroid, izzy, fdroid-archive, guardian, calyx, microg, molly, bitwarden, kde, kde-nightly'], category: ['string', 'optional category filter (substring)'], license: ['string', 'optional license filter (substring)'], limit: ['integer', 'default 20, max 200'], offset: ['integer', 'default 0'] },
@@ -223,7 +229,14 @@ function valid(t) {
 
 // ---------- protocols ----------
 const schema = (p) => ({ type: 'object', properties: Object.fromEntries(Object.entries(p).map(([k, v]) => [k, v[0] === 'array' ? { type: 'array', items: { type: 'string' }, description: v[1] } : { type: v[0], description: v[1] }])), required: Object.entries(p).filter(([, v]) => v[2]).map(([k]) => k) });
-async function run(name, args) { const S = await data(); const t = T[name]; if (!t) throw new Error('unknown tool ' + name); return t.f(S, args || {}); }
+async function run(name, args) {
+  const S = await data(); const t = T[name]; if (!t) throw new Error('unknown tool ' + name);
+  args = { ...(args || {}) };
+  if (args.query == null) args.query = args.q ?? args.search ?? args.name; // friendly aliases for GET-only tools
+  if (args.id == null) args.id = args.app ?? args.package ?? args.pkg;
+  if (typeof args.ids === 'string') args.ids = args.ids.split(',').map((x) => x.trim()).filter(Boolean);
+  return t.f(S, args);
+}
 
 async function mcp(msg) {
   const id = msg.id;
@@ -247,7 +260,33 @@ function openapi(base) {
   return { openapi: '3.1.0', info: { title: 'Kanz store', version: '1.0.0', description: 'Real access to the Kanz open-source Android app store.' }, servers: [{ url: base }], paths };
 }
 function page(base) {
-  return `# Kanz store (كنز): AI access\n\nThis private link opens the real Kanz store (Kanz catalog + F-Droid, IzzyOnDroid and other repos the app uses). Live data, read-only.\n\n## Connect\n- MCP (Streamable HTTP): ${base}/mcp\n- OpenAPI (for GPT Actions, agents, any HTTP tool): ${base}/openapi.json\n- Plain REST: POST ${base}/api/<tool> with JSON body, or GET ${base}/api/<tool>?arg=value\n\n## Tools\n${Object.entries(T).map(([n, t]) => `- ${n}: ${t.d} Args: ${Object.keys(t.p).join(', ') || 'none'}`).join('\n')}\n\nExample: ${base}/api/search_apps?query=podcast&limit=5\n`;
+  const e = (path) => `${base}${path}`;
+  return `# Kanz store (كنز): AI access
+
+This private link opens the real Kanz store: the Kanz catalog plus F-Droid, IzzyOnDroid and the other repos the app uses. Live data, read-only, JSON answers.
+
+## If you can only open URLs (GET fetch / browse tools): use these links, they return JSON
+- Overview (start here): ${e('/api/overview')}
+- Store facts and counts: ${e('/api/store_info')}
+- Search: ${e('/api/search_apps?q=newpipe&limit=5')}  (change q; optional source=fdroid|izzy|kanz, category=, license=, limit=, offset=)
+- One app: ${e('/api/get_app?id=org.schabi.newpipe')}
+- Versions: ${e('/api/list_versions?id=org.schabi.newpipe&limit=10')}
+- Download URL + SHA-256: ${e('/api/get_download?id=org.schabi.newpipe')}
+- Categories: ${e('/api/list_categories')}
+- Browse a category: ${e('/api/browse?category=Multimedia&limit=10')}
+- Newly added: ${e('/api/discover_new?days=14&limit=10')}
+- Alternatives to an app: ${e('/api/find_alternatives?id=org.schabi.newpipe&limit=10')}
+- Compare apps: ${e('/api/compare_apps?ids=org.schabi.newpipe,org.videolan.vlc')}
+- Developer submissions: ${e('/api/submission_info')}
+Every tool is at ${e('/api/<tool>')} with its arguments as query parameters (GET) or a JSON body (POST). The first request after a long idle can take up to a minute while the server wakes up.
+
+## If your tool supports connectors
+- GPT Actions or any OpenAPI client: import this schema URL: ${e('/openapi.json')}
+- MCP clients (Streamable HTTP): server URL ${e('/mcp')}
+
+## Tools
+${Object.entries(T).map(([n, t]) => `- ${n}: ${t.d} Args: ${Object.keys(t.p).join(', ') || 'none'}`).join('\n')}
+`;
 }
 
 const send = (res, code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type + '; charset=utf-8', 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'cache-control': 'no-store' }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
@@ -271,6 +310,7 @@ export const server = http.createServer(async (req, res) => {
       if (Array.isArray(body)) { const r = (await Promise.all(body.map(mcp))).filter(Boolean); return r.length ? send(res, 200, r) : send(res, 202, ''); }
       const r = await mcp(body || {}); return r ? send(res, 200, r) : send(res, 202, '');
     }
+    if (rest === '/api' || rest === '/api/') return send(res, 200, Object.fromEntries(Object.entries(T).map(([n, t]) => [`${base}/api/${n}`, t.d])));
     const t = rest.match(/^\/api\/([a-z_]+)$/);
     if (t && T[t[1]]) {
       let args = Object.fromEntries(u.searchParams); if (req.method === 'POST') args = { ...args, ...JSON.parse((await readBody(req)) || '{}') };
