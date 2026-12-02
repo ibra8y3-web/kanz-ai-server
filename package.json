@@ -1,0 +1,2 @@
+{ "name": "kanz-ai", "version": "1.0.0", "type": "module", "private": true, "engines": { "node": ">=18" },
+  "scripts": { "start": "node --expose-gc --max-old-space-size=380 kanz-ai.mjs" } }

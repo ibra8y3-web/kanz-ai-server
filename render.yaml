@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: kanz-ai
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: KANZ_AI_SECRET
+        generateValue: true
+      - key: KANZ_TTL_MIN
+        value: "43200"
