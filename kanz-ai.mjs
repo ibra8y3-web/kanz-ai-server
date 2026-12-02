@@ -44,6 +44,8 @@ async function loadKanz() {
     icon: a.ic ? SITE + 'icons/' + encodeURIComponent(a.id.replace('/', '_')) + '.png' : '',
     page: SITE + 'a/' + a.id.replace('/', '_') + '.html',
     versions: (a.v || []).map((v) => ({ version: v[0], date: v[1], file: v[2], size: v[3], sha256: v[4], url: v[5] })),
+    // the Kanz app does not list entries that are duplicates of another app, archived upstream, or have no release
+    hidden: !!a.dup || a.arch === 1 || !(a.v && a.v.length),
   }));
   return { apps, meta: { rev: j.rev, gen: j.gen, count: j.count } };
 }
@@ -97,12 +99,36 @@ async function loadRepo([sid, label, base]) {
   }
   return out;
 }
+// The Kanz app ships a built-in index (assets/catalog.tsv in the kanz-app repo, column 1 = package id, column 20 = repo number)
+// and adds the valid Kanz catalog entries on top. We read that same file live so our total is computed the way the app computes it.
+const APP_INDEX = process.env.KANZ_APP_INDEX || 'https://raw.githubusercontent.com/ibra8y3-web/kanz-app/main/app/assets/catalog.tsv';
+async function loadAppIndex() {
+  try {
+    const t = (await getBuf(APP_INDEX)).toString('utf8'); const ids = new Set(), byRepo = {}; let n = 0;
+    for (const l of t.split('\n')) { const f = l.split('\t'); if (f.length < 21) continue; n++; ids.add(f[0]); const sid = (REPOS[+f[19]] || ['other'])[0]; byRepo[sid] = (byRepo[sid] || 0) + 1; }
+    return { ids, n, byRepo };
+  } catch (e) { return null; }
+}
+const LATE = new Set(['fdroid-archive']); // the biggest, oldest index: loaded after the store is already usable
 async function load() {
   const errs = {}, all = [], meta = { repos: {} };
-  const k = await loadKanz(); all.push(...k.apps); meta.kanz = k.meta; meta.repos.kanz = k.apps.length;
+  const [k, baked] = await Promise.all([loadKanz(), loadAppIndex()]); all.push(...k.apps); meta.kanz = k.meta; meta.repos.kanz = k.apps.length; meta.baked = baked;
   for (const r of REPOS) { // sequential: keeps peak memory low (one big index at a time)
+    if (LATE.has(r[0])) continue;
     try { const a = await loadRepo(r); all.push(...a); meta.repos[r[0]] = a.length; globalThis.gc?.(); } catch (e) { errs[r[0]] = String(e.message || e); }
   }
+  return finish(all, meta, errs);
+}
+async function loadLate(S) { // adds the late repos to a ready store, then swaps in the full store
+  const all = S.all.slice(), meta = { ...S.meta, repos: { ...S.meta.repos } }, errs = {};
+  for (const r of REPOS) {
+    if (!LATE.has(r[0])) continue;
+    try { const a = await loadRepo(r); all.push(...a); meta.repos[r[0]] = a.length; globalThis.gc?.(); } catch (e) { errs[r[0]] = String(e.message || e); }
+  }
+  const full = finish(all, meta, errs, true); store = full; loadedAt = Date.now(); return full;
+}
+function finish(all, meta, errs, late) {
+  if (!late) for (const r of REPOS) if (LATE.has(r[0])) errs[r[0]] = 'still loading, ready in about a minute';
   const byKey = new Map(all.map((a) => [a.key, a]));
   const byId = new Map();
   for (const a of all) { (byId.get(a.id) || byId.set(a.id, []).get(a.id)).push(a); }
@@ -112,13 +138,24 @@ async function load() {
   loadErrors = errs;
   return { all, byKey, byId, meta, at: Date.now() };
 }
-async function data() {
-  if (store && Date.now() - loadedAt < TTL) return store;
-  if (!loading) loading = load().then((s) => { store = s; loadedAt = Date.now(); loading = null; return s; }, (e) => { loading = null; if (store) return store; throw e; });
-  return store && !loading ? store : loading;
+function startLoad() {
+  if (loading) return;
+  loading = load().then((s) => { store = s; loadedAt = Date.now(); loading = null; loadLate(s).catch((e) => console.error('late load failed', e.message)); return s; }, (e) => { loading = null; throw e; });
+  loading.catch(() => {});
+}
+async function data() { // never makes a caller wait for a refresh: old data is served while the new data loads
+  if (store && Date.now() - loadedAt >= TTL) startLoad();
+  if (store) return store;
+  startLoad();
+  throw Object.assign(new Error('The Kanz data is still loading after a restart (about 30 to 60 seconds). Please retry this same link in 30 seconds.'), { loading: true });
 }
 
 // ---------- tools ----------
+// What counts as "in the store" (same as the Kanz app): Kanz catalog entries that are not hidden, every live repo except the F-Droid Archive,
+// plus the archive-only apps the app itself lists (they are in its built-in index). Everything else in the archive is old versions.
+const inStore = (S, x) => x.source === 'kanz' ? !x.hidden : x.source !== 'fdroid-archive' || !!(S.meta.baked && S.meta.baked.ids.has(x.id));
+const vis = (S, a) => (x) => a.include_archive === true || a.include_archive === 'true' || inStore(S, x);
+const INC = ['boolean', 'default false: apps that exist only as old versions in the F-Droid Archive are left out; true includes them'];
 const tok = (s) => (s || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((x) => x.length > 1);
 const brief = (a) => ({ id: a.id, source: a.source, name: a.name, summary: a.summary, category: a.category, license: a.license,
   latest_version: a.versions[0]?.version || null, added: a.added || null, stars: a.stars ?? undefined, page: a.page || undefined, web: a.web || undefined });
@@ -141,8 +178,15 @@ const T = {
     d: 'Live facts about the Kanz store: app counts per source, catalog revision, Kanz app version and download, supported sources.',
     p: {}, f: async (S) => {
       const app = await (await fetch(SITE + 'app.json', { headers: UA })).json().catch(() => null);
-      return { name: 'Kanz (كنز)', site: SITE, apps_total: S.all.length, unique_package_ids: S.byId.size, by_source: S.meta.repos, kanz_catalog: S.meta.kanz,
-        kanz_app: app && { ...app, download: SITE + app.file }, sources_unavailable_now: loadErrors, loaded_at: new Date(S.at).toISOString(),
+      const kv = S.all.filter((x) => x.source === 'kanz'), kOk = kv.filter((x) => !x.hidden).length, b = S.meta.baked;
+      const live = { ...S.meta.repos }; const arch = live['fdroid-archive']; delete live['fdroid-archive'];
+      return { name: 'Kanz (كنز)', site: SITE, apps_total: b ? b.n + kOk : null,
+        total_explained: b ? 'Counted live the way the Kanz app counts: the app built-in index (' + b.n + ' apps, read now from the kanz-app repo file ' + APP_INDEX + ') plus the Kanz catalog entries that are shown (' + kOk + ' of ' + kv.length + '; the rest are duplicates, archived upstream, or have no release). The built-in index already includes ' + (b.byRepo['fdroid-archive'] || 0) + ' apps that now exist only in the F-Droid Archive.'
+          : 'The app built-in index could not be read right now, so no app-style total is given. See live_sources.',
+        in_app: b ? { built_in_index: b.n, built_in_by_source: b.byRepo, kanz_catalog_shown: kOk, kanz_catalog_hidden: kv.length - kOk } : null,
+        live_sources: live, live_sources_note: 'Packages in each repo right now (newer than the app built-in index, so these can be higher than in_app).',
+        fdroid_archive: { packages: arch ?? null, note: 'Old versions, not counted. Search/list/browse skip it by default; pass include_archive=true to include it.' },
+        kanz_catalog: S.meta.kanz, kanz_app: app && { ...app, download: SITE + app.file }, sources_unavailable_now: loadErrors, loaded_at: new Date(S.at).toISOString(),
         rule: 'Open-source / free apps only. Every version has a SHA-256.' };
     } },
   overview: {
@@ -153,10 +197,10 @@ const T = {
     } },
   search_apps: {
     d: 'Search every app in the store (Kanz catalog + F-Droid + IzzyOnDroid + other repos). Ranked by name/id/summary match.',
-    p: { query: ['string', 'search text', 1], source: ['string', 'optional: kanz, fdroid, izzy, fdroid-archive, guardian, calyx, microg, molly, bitwarden, kde, kde-nightly'], category: ['string', 'optional category filter (substring)'], license: ['string', 'optional license filter (substring)'], limit: ['integer', 'default 20, max 200'], offset: ['integer', 'default 0'] },
+    p: { query: ['string', 'search text', 1], source: ['string', 'optional: kanz, fdroid, izzy, fdroid-archive, guardian, calyx, microg, molly, bitwarden, kde, kde-nightly'], category: ['string', 'optional category filter (substring)'], license: ['string', 'optional license filter (substring)'], limit: ['integer', 'default 20, max 200'], offset: ['integer', 'default 0'], include_archive: INC },
     f: async (S, a) => {
       const q = String(a.query || '').toLowerCase().trim(), qt = tok(q); if (!q) throw new Error('query is required');
-      let r = S.all.filter((x) => (!a.source || x.source === a.source) && (!a.category || x.category.toLowerCase().includes(String(a.category).toLowerCase())) && (!a.license || x.license.toLowerCase().includes(String(a.license).toLowerCase())))
+      let r = S.all.filter(vis(S, { ...a, include_archive: a.include_archive || a.source === 'fdroid-archive' })).filter((x) => (!a.source || x.source === a.source) && (!a.category || x.category.toLowerCase().includes(String(a.category).toLowerCase())) && (!a.license || x.license.toLowerCase().includes(String(a.license).toLowerCase())))
         .map((x) => [score(x, q, qt), x]).filter((x) => x[0] > 0).sort((p, q2) => q2[0] - p[0]);
       const lim = Math.min(200, Math.max(1, +a.limit || 20)), off = Math.max(0, +a.offset || 0);
       const seen = new Set(); r = r.filter((x) => (seen.has(x[1].id) ? false : seen.add(x[1].id)));
@@ -183,25 +227,25 @@ const T = {
       if (!v) throw new Error('version not found'); return { id: x.id, source: x.source, ...v, verify: 'sha256sum the downloaded file and compare with sha256' };
     } },
   list_categories: {
-    d: 'All categories with app counts, optionally for one source.', p: { source: ['string', 'optional source'] },
-    f: async (S, a) => { const m = {}; for (const x of S.all) { if (a.source && x.source !== a.source) continue; for (const c of (x.categories || [x.category]).filter(Boolean)) m[c] = (m[c] || 0) + 1; }
+    d: 'All categories with app counts, optionally for one source.', p: { source: ['string', 'optional source'], include_archive: INC },
+    f: async (S, a) => { const m = {}; for (const x of S.all.filter(vis(S, a))) { if (a.source && x.source !== a.source) continue; for (const c of (x.categories || [x.category]).filter(Boolean)) m[c] = (m[c] || 0) + 1; }
       return Object.entries(m).sort((p, q) => q[1] - p[1]).map(([name, count]) => ({ name, count })); } },
   browse: {
     d: 'Browse apps by category, source or license, newest first (or most starred).',
-    p: { category: ['string', 'category (substring)'], source: ['string', 'source'], license: ['string', 'license'], sort: ['string', 'newest (default) or stars'], limit: ['integer', 'default 30'], offset: ['integer', 'default 0'] },
-    f: async (S, a) => { const r = S.all.filter((x) => (!a.source || x.source === a.source) && (!a.category || x.category.toLowerCase().includes(String(a.category).toLowerCase())) && (!a.license || x.license.toLowerCase().includes(String(a.license).toLowerCase())));
+    p: { category: ['string', 'category (substring)'], source: ['string', 'source'], license: ['string', 'license'], sort: ['string', 'newest (default) or stars'], limit: ['integer', 'default 30'], offset: ['integer', 'default 0'], include_archive: INC },
+    f: async (S, a) => { const r = S.all.filter(vis(S, a)).filter((x) => (!a.source || x.source === a.source) && (!a.category || x.category.toLowerCase().includes(String(a.category).toLowerCase())) && (!a.license || x.license.toLowerCase().includes(String(a.license).toLowerCase())));
       r.sort(a.sort === 'stars' ? (p, q) => (q.stars || 0) - (p.stars || 0) : (p, q) => (q.updated || q.added || '').localeCompare(p.updated || p.added || ''));
       const lim = Math.min(200, Math.max(1, +a.limit || 30)), off = Math.max(0, +a.offset || 0); return { total: r.length, offset: off, results: r.slice(off, off + lim).map(brief) }; } },
   discover_new: {
-    d: 'Newly added or recently updated apps (discover new tools).', p: { days: ['integer', 'default 14'], source: ['string', 'optional source'], limit: ['integer', 'default 30'] },
+    d: 'Newly added or recently updated apps (discover new tools).', p: { days: ['integer', 'default 14'], source: ['string', 'optional source'], limit: ['integer', 'default 30'], include_archive: INC },
     f: async (S, a) => { const cut = new Date(Date.now() - (+a.days || 14) * 864e5).toISOString().slice(0, 10);
-      const r = S.all.filter((x) => (!a.source || x.source === a.source) && (x.added || '') >= cut).sort((p, q) => q.added.localeCompare(p.added));
+      const r = S.all.filter(vis(S, a)).filter((x) => (!a.source || x.source === a.source) && (x.added || '') >= cut).sort((p, q) => q.added.localeCompare(p.added));
       return { since: cut, total: r.length, results: r.slice(0, Math.min(200, +a.limit || 30)).map(brief) }; } },
   find_alternatives: {
-    d: 'Apps similar to a given app (same category + shared keywords in name/summary), ranked.', p: { id: ['string', 'app id', 1], source: ['string', 'optional source'], limit: ['integer', 'default 10'] },
+    d: 'Apps similar to a given app (same category + shared keywords in name/summary), ranked.', p: { id: ['string', 'app id', 1], source: ['string', 'optional source'], limit: ['integer', 'default 10'], include_archive: INC },
     f: async (S, a) => { const x = pick(S, a.id, a.source); if (!x) throw new Error('app not found: ' + a.id);
       const kt = new Set(tok(x.name + ' ' + x.summary).filter((t) => t.length > 3)); const cats = new Set(x.categories || (x.category ? [x.category] : []));
-      const r = []; for (const y of S.all) { if (y.id === x.id) continue; let s = 0; for (const c of (y.categories || (y.category ? [y.category] : []))) if (cats.has(c)) s += 3;
+      const r = [], vf = vis(S, a); for (const y of S.all) { if (y.id === x.id || !vf(y)) continue; let s = 0; for (const c of (y.categories || (y.category ? [y.category] : []))) if (cats.has(c)) s += 3;
         if (!s) continue; for (const t of tok(y.name + ' ' + y.summary)) if (kt.has(t)) s += 2; if (s > 5) r.push([s, y]); }
       r.sort((p, q) => q[0] - p[0]); return { for: brief(x), alternatives: r.slice(0, Math.min(50, +a.limit || 10)).map(([s, y]) => ({ ...brief(y), match_score: s })) }; } },
   compare_apps: {
@@ -264,6 +308,7 @@ function page(base) {
   return `# Kanz store (كنز): AI access
 
 This private link opens the real Kanz store: the Kanz catalog plus F-Droid, IzzyOnDroid and the other repos the app uses. Live data, read-only, JSON answers.
+The store total is counted live the same way the Kanz app counts it (see total_explained in store_info). The F-Droid Archive (old versions) is not counted and is skipped by search, browse and lists unless you pass include_archive=true.
 
 ## If you can only open URLs (GET fetch / browse tools): use these links, they return JSON
 - Overview (start here): ${e('/api/overview')}
@@ -290,6 +335,7 @@ ${Object.entries(T).map(([n, t]) => `- ${n}: ${t.d} Args: ${Object.keys(t.p).joi
 }
 
 const send = (res, code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type + '; charset=utf-8', 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'cache-control': 'no-store' }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
+const sendLoading = (res, message) => { res.setHeader('retry-after', '30'); return send(res, 503, { status: 'loading', retry_after_seconds: 30, message }); };
 const readBody = (req) => new Promise((ok, no) => { const c = []; req.on('data', (d) => c.push(d)); req.on('end', () => ok(Buffer.concat(c).toString())); req.on('error', no); });
 
 export const server = http.createServer(async (req, res) => {
@@ -302,7 +348,7 @@ export const server = http.createServer(async (req, res) => {
     if (!m) return send(res, 404, { error: 'not found' });
     if (!valid(m[1])) return send(res, 403, { error: 'invalid link' });
     const base = `${proto}://${host}/ai/${m[1]}`, rest = m[2] || '/';
-    if (rest === '/' || rest === '/llms.txt') return send(res, 200, page(base), 'text/plain');
+    if (rest === '/' || rest === '/llms.txt') { if (!store) startLoad(); return send(res, 200, (store ? '' : '> STATUS: the server just woke up and is loading the app data (about 30 to 60 seconds). The links below answer "loading, retry in 30 seconds" until it is ready. Retry the same link after 30 seconds.\n\n') + page(base), 'text/plain'); }
     if (rest === '/openapi.json') return send(res, 200, openapi(base));
     if (rest === '/mcp') {
       if (req.method === 'GET') return send(res, 405, { error: 'use POST (Streamable HTTP)' });
@@ -314,11 +360,11 @@ export const server = http.createServer(async (req, res) => {
     const t = rest.match(/^\/api\/([a-z_]+)$/);
     if (t && T[t[1]]) {
       let args = Object.fromEntries(u.searchParams); if (req.method === 'POST') args = { ...args, ...JSON.parse((await readBody(req)) || '{}') };
-      try { return send(res, 200, await run(t[1], args)); } catch (e) { return send(res, 400, { error: e.message }); }
+      try { return send(res, 200, await run(t[1], args)); } catch (e) { if (e.loading) return sendLoading(res, e.message); return send(res, 400, { error: e.message }); }
     }
     return send(res, 404, { error: 'not found' });
   } catch (e) { return send(res, 500, { error: String(e.message || e) }); }
 });
 if (process.argv[1] && import.meta.url === new URL('file://' + process.argv[1]).href) {
-  server.listen(PORT, () => console.log('kanz-ai on ' + PORT)); data().then(() => console.log('data loaded'), (e) => console.error('load failed', e.message));
+  server.listen(PORT, () => console.log('kanz-ai on ' + PORT)); data().catch(() => {}); loading && loading.then(() => console.log('data loaded (core)'), (e) => console.error('load failed', e.message));
 }
